@@ -231,6 +231,13 @@ Five things about that handoff are load-bearing and easy to undo:
   WebView — a queued promise or state update there may never run. The reloaded page pulls the
   token on boot, which cannot be mistimed.
 
+**The same handoff carries the publishing grant.** A creator whose ATProto permission lapsed
+opens the authorize page with `purpose=publish`. The app binds the enrollment to its own
+account when it starts it, so the page starts the grant for that account and the browser
+supplies only the identity server's consent; the callback mints the one-time code, the app
+redeems it, and the reloaded page reads the new publishing state. Nothing is granted from
+inside the webview.
+
 ## Layout
 
 ```
