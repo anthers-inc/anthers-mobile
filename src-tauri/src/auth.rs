@@ -243,10 +243,7 @@ pub async fn begin_sign_in(
 	)
 	.await?;
 	if !res.status().is_success() {
-		return Err(format!(
-			"Anthers refused the request ({})",
-			res.status()
-		));
+		return Err(format!("Anthers refused the request ({})", res.status()));
 	}
 
 	// Only keep the sign-in once the server has accepted its challenge, so a failed start
@@ -496,8 +493,13 @@ mod tests {
 
 	#[test]
 	fn a_sign_in_does_not_claim_a_purpose() {
-		let url = authorize_url("https://anthers.org", "abc123", "alice.anthers.social", "login")
-			.unwrap();
+		let url = authorize_url(
+			"https://anthers.org",
+			"abc123",
+			"alice.anthers.social",
+			"login",
+		)
+		.unwrap();
 		let parsed = Url::parse(&url).unwrap();
 		let params: HashMap<_, _> = parsed.query_pairs().into_owned().collect();
 		assert_eq!(params.get("challenge").map(String::as_str), Some("abc123"));
