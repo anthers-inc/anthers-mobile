@@ -17,6 +17,11 @@
 //! `take_pending_code`, `sign_out`) and the event is `desktop-auth-code`, because
 //! `@anthers/web-shared`'s `desktop.ts` already invokes exactly those. Matching them is why
 //! the sign-in surface needed no change to run on a phone.
+//!
+//! ⭐ **The same handoff carries a publishing grant.** `purpose=publish` asks the authorize
+//! page to get the identity server's consent for the account the app already holds; the
+//! callback mints the one-time code, and the same poll redeems it. Nothing about the grant
+//! happens inside this webview.
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -54,11 +59,11 @@ fn pending_file(app: &AppHandle) -> Result<PathBuf, String> {
 fn remember_pending(app: &AppHandle, pending: &Pending) -> Result<(), String> {
 	let path = pending_file(app)?;
 	if let Some(dir) = path.parent() {
-		std::fs::create_dir_all(dir).map_err(|e| format!("Could not keep the sign-in: {e}"))?;
+		std::fs::create_dir_all(dir).map_err(|e| format!("Could not keep the request: {e}"))?;
 	}
 	let body =
-		serde_json::to_string(pending).map_err(|e| format!("Could not keep the sign-in: {e}"))?;
-	std::fs::write(&path, body).map_err(|e| format!("Could not keep the sign-in: {e}"))
+		serde_json::to_string(pending).map_err(|e| format!("Could not keep the request: {e}"))?;
+	std::fs::write(&path, body).map_err(|e| format!("Could not keep the request: {e}"))
 }
 
 /// What this app is waiting to redeem, read without consuming it, so a poll can retry.
@@ -151,10 +156,15 @@ fn sha256_hex(input: &str) -> String {
 async fn post_json(
 	url: &str,
 	body: &serde_json::Value,
+	token: Option<&str>,
 ) -> Result<tauri_plugin_http::reqwest::Response, String> {
-	tauri_plugin_http::reqwest::Client::new()
+	let mut request = tauri_plugin_http::reqwest::Client::new()
 		.post(url)
-		.header("Content-Type", "application/json")
+		.header("Content-Type", "application/json");
+	if let Some(token) = token {
+		request = request.header("Authorization", format!("Bearer {token}"));
+	}
+	request
 		.body(body.to_string())
 		.send()
 		.await
@@ -169,6 +179,33 @@ async fn get_json(url: &str) -> Result<tauri_plugin_http::reqwest::Response, Str
 		.map_err(|e| format!("Could not reach Anthers: {e}"))
 }
 
+/// The authorize page URL for one handoff.
+///
+/// `purpose` is `login` for the sign-in this page was built for and `publish` for the grant
+/// that reuses it. The handle rides along for the sign-in flow's own field; a publishing
+/// grant takes its account from the enrollment the app bound at start, never from the URL.
+fn authorize_url(
+	web_base: &str,
+	challenge: &str,
+	handle: &str,
+	purpose: &str,
+) -> Result<String, String> {
+	let mut url = tauri::Url::parse(&format!("{web_base}/desktop/authorize"))
+		.map_err(|e| format!("Could not open your browser: {e}"))?;
+	{
+		let mut query = url.query_pairs_mut();
+		query.append_pair("challenge", challenge);
+		query.append_pair("redirect", "mobile");
+		if !handle.is_empty() {
+			query.append_pair("handle", handle);
+		}
+		if purpose == "publish" {
+			query.append_pair("purpose", "publish");
+		}
+	}
+	Ok(url.to_string())
+}
+
 /// Mint a PKCE challenge, register it with the server, and open the authorize page in the
 /// system browser. Returns the opened URL so the UI can offer it as copyable text — a button
 /// that silently does nothing on a device with no browser handler is a dead end.
@@ -176,20 +213,38 @@ async fn get_json(url: &str) -> Result<tauri_plugin_http::reqwest::Response, Str
 pub async fn begin_sign_in(
 	app: AppHandle,
 	browser: State<'_, Browser>,
+	store: State<'_, Keystore>,
 	handle: String,
 	label: String,
+	purpose: Option<String>,
 ) -> Result<String, String> {
+	let purpose = purpose.unwrap_or_else(|| "login".into());
+	if purpose != "login" && purpose != "publish" {
+		return Err("Unknown sign-in purpose.".into());
+	}
+	// A publishing grant is bound to the account this app is signed in as; the start call
+	// carries the session so the server can bind it. A sign-in has no session yet.
+	let token = if purpose == "publish" {
+		Some(
+			store
+				.read()
+				.ok_or("Sign in before giving the permission.")?,
+		)
+	} else {
+		None
+	};
 	let verifier = random_hex();
 	let challenge = sha256_hex(&verifier);
 
 	let res = post_json(
 		&format!("{}/api/auth/desktop/start", api_base_url()),
-		&serde_json::json!({ "challenge": challenge, "label": label }),
+		&serde_json::json!({ "challenge": challenge, "label": label, "purpose": purpose }),
+		token.as_deref(),
 	)
 	.await?;
 	if !res.status().is_success() {
 		return Err(format!(
-			"Anthers refused the sign-in request ({})",
+			"Anthers refused the request ({})",
 			res.status()
 		));
 	}
@@ -207,11 +262,10 @@ pub async fn begin_sign_in(
 	// `redirect=mobile` is what tells the page to answer on the app link rather than on the
 	// desktop's custom scheme, and `handle` is what lets a browser with no Anthers session
 	// start the OAuth at the person's own identity server instead of bouncing to `/login`.
-	// See `DesktopAuthorizePage` in the platform repository.
-	let url = format!(
-		"{}/desktop/authorize?challenge={challenge}&redirect=mobile&handle={handle}",
-		web_base_url()
-	);
+	// `purpose=publish` is the same handoff asking the browser to authorize the publishing
+	// grant for the account the app already holds. See `DesktopAuthorizePage` in the platform
+	// repository.
+	let url = authorize_url(&web_base_url(), &challenge, &handle, &purpose)?;
 	// 🚨 **`Browser`, never a plain `ACTION_VIEW`.** This app answers verified `anthers.org`
 	// links, so the authorize page it is handing over is a URL this app is a handler for: an
 	// ordinary view intent resolves back into it, the window stays put, and the person has to
@@ -232,10 +286,11 @@ async fn exchange_session(
 	let res = post_json(
 		&format!("{}/api/auth/desktop/exchange", api_base_url()),
 		&serde_json::json!({ "code": code, "verifier": verifier }),
+		None,
 	)
 	.await?;
 	if !res.status().is_success() {
-		return Err("That sign-in is no longer valid. Try again.".into());
+		return Err("That approval is no longer valid. Try again.".into());
 	}
 
 	let text = res
@@ -277,7 +332,7 @@ pub async fn complete_sign_in(
 	code: String,
 ) -> Result<SignInResult, String> {
 	let pending =
-		read_pending(&app).ok_or("This sign-in didn't start here. Try signing in again.")?;
+		read_pending(&app).ok_or("This request didn't start here. Try again from the app.")?;
 	let result = exchange_session(&app, &store, &code, &pending.verifier).await?;
 	forget_pending(&app);
 	Ok(result)
@@ -296,11 +351,11 @@ pub async fn await_sign_in(
 	store: State<'_, Keystore>,
 ) -> Result<SignInResult, String> {
 	let pending =
-		read_pending(&app).ok_or("This sign-in didn't start here. Try signing in again.")?;
+		read_pending(&app).ok_or("This request didn't start here. Try again from the app.")?;
 	let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10 * 60);
 	loop {
 		if std::time::Instant::now() >= deadline {
-			return Err("That sign-in took too long. Start it again from this screen.".into());
+			return Err("That approval took too long. Start it again from this screen.".into());
 		}
 		match get_json(&format!(
 			"{}/api/auth/desktop/poll/{}",
@@ -325,7 +380,7 @@ pub async fn await_sign_in(
 				}
 			}
 			// A challenge the server no longer holds: it expired, or another path redeemed it.
-			Ok(_) => return Err("That sign-in expired. Start it again from this screen.".into()),
+			Ok(_) => return Err("That approval expired. Start it again from this screen.".into()),
 			// A network blip is not an answer; keep asking until the deadline.
 			Err(_) => {}
 		}
@@ -382,7 +437,9 @@ pub fn callback_code(url: &tauri::Url) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-	use super::callback_code;
+	use std::collections::HashMap;
+
+	use super::{authorize_url, callback_code};
 	use tauri::Url;
 
 	fn code(url: &str) -> Option<String> {
@@ -415,5 +472,39 @@ mod tests {
 		assert_eq!(code("https://anthers.org/works/abc?code=abc123"), None);
 		assert_eq!(code("https://anthers.org/auth/callback"), None);
 		assert_eq!(code("https://anthers.org/auth/callback?code="), None);
+	}
+
+	#[test]
+	fn a_publish_grant_carries_its_purpose_and_the_apps_handle() {
+		let url = authorize_url(
+			"https://anthers.org",
+			"abc123",
+			"alice.anthers.social",
+			"publish",
+		)
+		.unwrap();
+		let parsed = Url::parse(&url).unwrap();
+		let params: HashMap<_, _> = parsed.query_pairs().into_owned().collect();
+		assert_eq!(params.get("challenge").map(String::as_str), Some("abc123"));
+		assert_eq!(
+			params.get("handle").map(String::as_str),
+			Some("alice.anthers.social")
+		);
+		assert_eq!(params.get("redirect").map(String::as_str), Some("mobile"));
+		assert_eq!(params.get("purpose").map(String::as_str), Some("publish"));
+	}
+
+	#[test]
+	fn a_sign_in_does_not_claim_a_purpose() {
+		let url = authorize_url("https://anthers.org", "abc123", "alice.anthers.social", "login")
+			.unwrap();
+		let parsed = Url::parse(&url).unwrap();
+		let params: HashMap<_, _> = parsed.query_pairs().into_owned().collect();
+		assert_eq!(params.get("challenge").map(String::as_str), Some("abc123"));
+		assert_eq!(
+			params.get("handle").map(String::as_str),
+			Some("alice.anthers.social")
+		);
+		assert!(!params.contains_key("purpose"));
 	}
 }
