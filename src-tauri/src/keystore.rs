@@ -18,10 +18,12 @@
 
 /// The plugin handle the Kotlin side is reached through.
 #[cfg(target_os = "android")]
+#[derive(Clone)]
 pub struct Keystore(pub tauri::plugin::PluginHandle<tauri::Wry>);
 
 /// Nothing to hold where there is no Android keystore to hold it.
 #[cfg(not(target_os = "android"))]
+#[derive(Clone)]
 pub struct Keystore;
 
 #[cfg(target_os = "android")]

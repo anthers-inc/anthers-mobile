@@ -22,6 +22,10 @@
 //! page to get the identity server's consent for the account the app already holds; the
 //! callback mints the one-time code, and the same poll redeems it. Nothing about the grant
 //! happens inside this webview.
+//!
+//! ⭐ **The session never reaches the webview.** A redemption writes the token to the
+//! keystore and reports only how it persisted; `transport.rs` attaches the bearer to API
+//! calls itself, so no token exists in JavaScript.
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -32,6 +36,7 @@ use tauri::{AppHandle, Manager, State};
 
 use crate::browser::Browser;
 use crate::keystore::Keystore;
+use crate::session::Session;
 
 /// What the shell needs to finish a sign-in it started: the verifier it must prove, and the
 /// challenge the server knows the enrollment by.
@@ -99,9 +104,13 @@ impl PendingCode {
 	}
 }
 
+/// What a completed sign-in reports to JavaScript: only how the session persisted.
+///
+/// 🚨 **No token, by construction.** The token is written into the keystore and the
+/// in-process session before this is returned; the web client learns it is signed in by
+/// asking `/api/auth/me` through the shell's transport, not by being handed a credential.
 #[derive(Serialize)]
 pub struct SignInResult {
-	pub token: String,
 	/// The label the web app already knows: a store that outlives the process. "memoryOnly"
 	/// is what the desktop reports when no keychain is available; there is no equivalent
 	/// here, because a phone always has a keystore.
@@ -213,7 +222,7 @@ fn authorize_url(
 pub async fn begin_sign_in(
 	app: AppHandle,
 	browser: State<'_, Browser>,
-	store: State<'_, Keystore>,
+	session: State<'_, Session>,
 	handle: String,
 	label: String,
 	purpose: Option<String>,
@@ -226,8 +235,9 @@ pub async fn begin_sign_in(
 	// carries the session so the server can bind it. A sign-in has no session yet.
 	let token = if purpose == "publish" {
 		Some(
-			store
-				.read()
+			session
+				.token()
+				.await
 				.ok_or("Sign in before giving the permission.")?,
 		)
 	} else {
@@ -277,6 +287,7 @@ pub async fn begin_sign_in(
 async fn exchange_session(
 	app: &AppHandle,
 	store: &Keystore,
+	session: &Session,
 	code: &str,
 	verifier: &str,
 ) -> Result<SignInResult, String> {
@@ -302,13 +313,15 @@ async fn exchange_session(
 		.ok_or("Anthers did not return a session.")?;
 
 	store.write(token)?;
+	session.set(token.to_string());
 
 	// 🚨 **Reload the page into its signed-in self, rather than asking it to notice.** The
 	// exchange usually finishes while the browser still owns the screen, and Android freezes a
 	// backgrounded WebView: a React state update or a promise continuation queued there may
 	// never run, which is how a session that existed on the server and in the keystore still
 	// showed as a signed-out app. A reload is not a hint. It runs when the page next has a
-	// thread, and the fresh page pulls this token on boot (`session_token`).
+	// thread, and the fresh page boots against the session the shell already holds through
+	// the transport, which cannot be mistimed.
 	if let Some(window) = app.get_webview_window("main") {
 		let _ = app.run_on_main_thread(move || {
 			let _ = window.eval("window.location.reload()");
@@ -316,7 +329,6 @@ async fn exchange_session(
 	}
 
 	Ok(SignInResult {
-		token: token.to_string(),
 		persistence: Persistence::Keychain,
 	})
 }
@@ -326,11 +338,12 @@ async fn exchange_session(
 pub async fn complete_sign_in(
 	app: AppHandle,
 	store: State<'_, Keystore>,
+	session: State<'_, Session>,
 	code: String,
 ) -> Result<SignInResult, String> {
 	let pending =
 		read_pending(&app).ok_or("This request didn't start here. Try again from the app.")?;
-	let result = exchange_session(&app, &store, &code, &pending.verifier).await?;
+	let result = exchange_session(&app, &store, &session, &code, &pending.verifier).await?;
 	forget_pending(&app);
 	Ok(result)
 }
@@ -346,6 +359,7 @@ pub async fn complete_sign_in(
 pub async fn await_sign_in(
 	app: AppHandle,
 	store: State<'_, Keystore>,
+	session: State<'_, Session>,
 ) -> Result<SignInResult, String> {
 	let pending =
 		read_pending(&app).ok_or("This request didn't start here. Try again from the app.")?;
@@ -371,7 +385,8 @@ pub async fn await_sign_in(
 				let body: serde_json::Value = serde_json::from_str(&text)
 					.map_err(|e| format!("Unexpected reply from Anthers: {e}"))?;
 				if let Some(code) = body.get("code").and_then(|code| code.as_str()) {
-					let result = exchange_session(&app, &store, code, &pending.verifier).await?;
+					let result =
+						exchange_session(&app, &store, &session, code, &pending.verifier).await?;
 					forget_pending(&app);
 					return Ok(result);
 				}
@@ -383,17 +398,6 @@ pub async fn await_sign_in(
 		}
 		tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 	}
-}
-
-/// The stored session token, for the page to ask for when it boots.
-///
-/// 🚨 **A pull, not a push.** The shell used to evaluate the token into the page when its
-/// keystore read finished, which lands in whatever document exists at that moment — often the
-/// blank one that the app's real page then replaces, taking the token with it. Asking on boot
-/// is the page's own business and cannot be mistimed.
-#[tauri::command]
-pub async fn session_token(store: State<'_, Keystore>) -> Result<Option<String>, String> {
-	Ok(store.read())
 }
 
 /// Whether a sign-in is still waiting to be redeemed, so a launch can resume waiting for it.
@@ -409,9 +413,17 @@ pub fn take_pending_code(code: State<'_, PendingCode>) -> Option<String> {
 }
 
 /// Drop the stored session. Safe even when the server-side revocation failed.
+///
+/// The web client reaches this through the runtime's `clearSession()`, so signing out works
+/// without a token in JavaScript.
 #[tauri::command]
-pub async fn sign_out(store: State<'_, Keystore>) -> Result<(), String> {
-	store.clear()
+pub async fn sign_out(
+	store: State<'_, Keystore>,
+	session: State<'_, Session>,
+) -> Result<(), String> {
+	store.clear()?;
+	session.clear();
+	Ok(())
 }
 
 /// The one-time code out of an app link, when it is the one this app is waiting for.
@@ -489,6 +501,17 @@ mod tests {
 		);
 		assert_eq!(params.get("redirect").map(String::as_str), Some("mobile"));
 		assert_eq!(params.get("purpose").map(String::as_str), Some("publish"));
+	}
+
+	/// The sign-in result reaches JavaScript in the webview, so it must carry the persistence
+	/// answer and never the session itself.
+	#[test]
+	fn a_sign_in_result_carries_no_token() {
+		let result = super::SignInResult {
+			persistence: super::Persistence::Keychain,
+		};
+		let json = serde_json::to_string(&result).unwrap();
+		assert_eq!(json, r#"{"persistence":"keychain"}"#);
 	}
 
 	#[test]

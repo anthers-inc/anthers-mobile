@@ -32,7 +32,8 @@ import javax.crypto.spec.GCMParameterSpec
  *
  * ⚠️ Every method is called from Rust on a worker thread, never from JavaScript: no capability
  * permission is declared for this plugin on purpose, so the webview cannot read the token out
- * of storage even if a page is compromised. It only ever sees the token the shell injected.
+ * of storage even if a page is compromised. The webview never sees the token at all — the
+ * shell's HTTP transport attaches it to API requests itself.
  */
 @InvokeArg
 internal class WriteArgs {
