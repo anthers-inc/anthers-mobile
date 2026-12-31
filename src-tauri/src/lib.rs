@@ -21,28 +21,32 @@
 //! for exactly this case, so the shell defines it before any app JS runs — the plugin's
 //! `js_init_script` is what guarantees that ordering on every platform.
 //!
-//! ⚠️ **The token arrives a moment later than the shape does.** A stored session has to be
-//! read from the Android keystore, which is a blocking call that cannot run on the main
-//! thread, so `on_webview_ready` reads it on its own thread and evaluates `setToken` into the
-//! page. `getToken()` answers null until then; `apiFetch` re-roots per request, so the
-//! requests the app makes after its first paint carry the session.
+//! ⭐ **The runtime carries the shell's transport, not the token.** The web app sends every
+//! API request and upload through `fetch` on `__ANTHERS_NATIVE__`; the shell performs the
+//! request in Rust (`transport.rs`), attaches the bearer from its keystore-backed session
+//! itself, and hands back only the HTTP answer. The token never enters JavaScript: there is
+//! no `getToken`, no `setToken`, and no script carrying a token literal.
 
 mod auth;
 mod browser;
 mod keystore;
+mod session;
+mod transport;
 
 use tauri::{Emitter, Manager};
 
 use auth::PendingCode;
 use browser::Browser;
 use keystore::Keystore;
+use session::Session;
+use transport::Transport;
 
 /// The API origin this build talks to. Override at build time:
 /// `ANTHERS_API_BASE=https://staging.example.org bunx tauri android build`.
 ///
 /// Debug builds point at the Android emulator's host alias rather than `localhost`, which on
 /// a phone is the phone itself.
-fn api_base_url() -> String {
+pub(crate) fn api_base_url() -> String {
 	option_env!("ANTHERS_API_BASE")
 		.map(str::to_string)
 		.unwrap_or_else(|| {
@@ -56,9 +60,15 @@ fn api_base_url() -> String {
 
 /// The shape `apiBaseUrl()` reads, defined before any app JS in every webview.
 ///
-/// `fetch` is deliberately not supplied, matching the desktop: `apiFetch()` then uses the
-/// webview's own, a non-credentialed cross-origin request carrying no cookie, which the API's
-/// origin allow-list admits (`http://tauri.localhost` is the same origin Windows produces).
+/// It carries `fetch`, the shell's transport: the web client sends every API request and
+/// upload through this function, it maps the request into the `native_fetch` command with the
+/// body base64-encoded for Tauri's JSON IPC, and it maps progress messages and an abort
+/// signal back onto the platform's contract. The token is never here — the shell attaches
+/// the bearer in Rust (`transport.rs`) after checking the request's origin.
+///
+/// `clearSession()` gives the web client a native way to drop the stored session without
+/// holding a token to clear it with; it invokes `sign_out`, which clears the keystore and
+/// the in-process session.
 ///
 /// It also carries the safe-area bridge. The Android WebView does not report the status bar
 /// or the navigation bar through `env(safe-area-inset-*)`; `MainActivity` measures the real
@@ -71,25 +81,187 @@ fn runtime_script(api_base: &str) -> String {
 	// `replace` rather than a `format!` string: the script's own braces would all need
 	// doubling, and a JS template literal is unreadable enough without that.
 	r#"(() => {
-	let token = null;
-	// 🚨 **The page waits for this before its first "who am I" request.** The keystore read
-	// blocks, so it happens on a worker and the answer arrives after the page has booted;
-	// without a promise to wait on, the first request goes out without the token and the app
-	// concludes it is signed out — with a perfectly good session in hand.
-	let settleToken;
-	const tokenReady = new Promise((resolve) => { settleToken = resolve; });
+	const invoke = (cmd, args) => window.__TAURI_INTERNALS__.invoke(cmd, args);
+	const abortError = () => {
+		if (typeof DOMException === "function") {
+			return new DOMException("Aborted", "AbortError");
+		}
+		const error = new Error("Aborted");
+		error.name = "AbortError";
+		return error;
+	};
+	const bytesToBase64 = (bytes) => {
+		let binary = "";
+		const step = 0x8000;
+		for (let i = 0; i < bytes.length; i += step) {
+			binary += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
+		}
+		return btoa(binary);
+	};
+	const base64ToBytes = (encoded) => {
+		const binary = atob(encoded || "");
+		const bytes = new Uint8Array(binary.length);
+		for (let i = 0; i < binary.length; i += 1) {
+			bytes[i] = binary.charCodeAt(i);
+		}
+		return bytes;
+	};
+	const encodeBytes = (value) => {
+		if (value instanceof ArrayBuffer) {
+			return bytesToBase64(new Uint8Array(value));
+		}
+		if (ArrayBuffer.isView(value)) {
+			return bytesToBase64(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+		}
+		throw new Error("This request body cannot be sent through the shell transport.");
+	};
+	const wireBody = async (body) => {
+		if (!body) return undefined;
+		if (body.kind === "text") {
+			return { kind: "text", text: String(body.text ?? "") };
+		}
+		if (body.kind === "bytes") {
+			return { kind: "bytes", base64: encodeBytes(body.bytes) };
+		}
+		if (body.kind === "blob") {
+			const bytes = new Uint8Array(await body.blob.arrayBuffer());
+			return { kind: "bytes", base64: bytesToBase64(bytes) };
+		}
+		if (body.kind === "form") {
+			const entries = [];
+			for (const entry of body.entries || []) {
+				if (entry.kind === "field") {
+					entries.push({
+						kind: "field",
+						name: String(entry.name),
+						value: String(entry.value),
+					});
+				} else if (entry.kind === "file") {
+					const bytes = new Uint8Array(await entry.blob.arrayBuffer());
+					entries.push({
+						kind: "file",
+						name: String(entry.name),
+						filename: String(entry.filename || "blob"),
+						contentType: String(entry.contentType || "application/octet-stream"),
+						base64: bytesToBase64(bytes),
+					});
+				}
+			}
+			return { kind: "form", entries };
+		}
+		throw new Error("This request body cannot be sent through the shell transport.");
+	};
+	const wireHeaders = (headers, body) => {
+		const out = {};
+		let hasContentType = false;
+		for (const [name, value] of Object.entries(headers || {})) {
+			const lower = name.toLowerCase();
+			if (lower === "authorization") continue;
+			if (lower === "content-type") hasContentType = true;
+			out[name] = String(value);
+		}
+		if (body && body.kind === "blob" && body.contentType && !hasContentType) {
+			out["content-type"] = String(body.contentType);
+		}
+		if (body && body.kind === "form") {
+			for (const name of Object.keys(out)) {
+				if (name.toLowerCase() === "content-type") delete out[name];
+			}
+		}
+		return out;
+	};
+	let nextRequestId = 0;
+	const nativeFetch = (request) =>
+		new Promise((resolve, reject) => {
+			nextRequestId += 1;
+			const id = `fetch-${Date.now()}-${nextRequestId}`;
+			const signal = request && request.signal;
+			let settled = false;
+			let started = false;
+			let progressId = null;
+			let onAbort = null;
+			const cleanup = () => {
+				if (progressId !== null) {
+					try {
+						window.__TAURI_INTERNALS__.unregisterCallback(progressId);
+					} catch {}
+					progressId = null;
+				}
+				if (signal && onAbort) {
+					signal.removeEventListener("abort", onAbort);
+				}
+			};
+			if (signal && signal.aborted) {
+				reject(abortError());
+				return;
+			}
+			if (signal) {
+				onAbort = () => {
+					if (settled) return;
+					settled = true;
+					if (started) {
+						invoke("cancel_native_fetch", { id }).catch(() => {});
+					}
+					cleanup();
+					reject(abortError());
+				};
+				signal.addEventListener("abort", onAbort, { once: true });
+			}
+			(async () => {
+				let progress = null;
+				const callback = request && request.onUploadProgress;
+				if (typeof callback === "function") {
+					progressId = window.__TAURI_INTERNALS__.transformCallback((event) => {
+						if (!event || typeof event !== "object" || !("message" in event)) return;
+						const message = event.message;
+						if (!message || typeof message.loaded !== "number") return;
+						const total = typeof message.total === "number" ? message.total : null;
+						callback(message.loaded, total);
+					});
+					progress = `__CHANNEL__:${progressId}`;
+				}
+				const body = await wireBody(request && request.body);
+				if (settled) return;
+				started = true;
+				const answer = await invoke("native_fetch", {
+					request: {
+						id,
+						method: String((request && request.method) || "GET").toUpperCase(),
+						url: String((request && request.url) || ""),
+						headers: wireHeaders(request && request.headers, request && request.body),
+						auth: request && request.auth === "session" ? "session" : "none",
+						...(body === undefined ? {} : { body }),
+					},
+					progress,
+				});
+				if (settled) return;
+				settled = true;
+				cleanup();
+				resolve({
+					status: answer.status,
+					statusText: answer.statusText || "",
+					headers: answer.headers || {},
+					body: base64ToBytes(answer.body || ""),
+				});
+			})().catch((error) => {
+				if (settled) return;
+				settled = true;
+				cleanup();
+				const message =
+					typeof error === "string"
+						? error
+						: error && typeof error.message === "string"
+							? error.message
+							: String(error);
+				reject(new Error(message));
+			});
+		});
+
 	globalThis.__ANTHERS_NATIVE__ = {
 		platform: "android",
 		apiBaseUrl: __API_BASE__,
-		getToken: () => token,
-		setToken: (next) => {
-			token = next;
-			if (settleToken) {
-				settleToken();
-				settleToken = undefined;
-			}
-		},
-		whenTokenReady: () => tokenReady,
+		fetch: nativeFetch,
+		clearSession: () => invoke("sign_out").then(() => undefined),
 	};
 
 	const applyInsets = (payload) => {
@@ -123,43 +295,6 @@ fn runtime_script(api_base: &str) -> String {
 		.replace("__API_BASE__", &base)
 }
 
-/// Fill the token the webview will present, once the keystore has answered.
-///
-/// 🚨 **On its own thread, because the keystore call blocks.** It posts to the Android main
-/// looper and waits on a channel, so running it on the main thread deadlocks the app before
-/// its first frame. The `eval` is marshalled back to the main thread, which is where the
-/// webview lives.
-fn restore_session(webview: tauri::Webview<tauri::Wry>) {
-	let app = webview.app_handle().clone();
-	std::thread::spawn(move || {
-		let Some(store) = app.try_state::<Keystore>() else {
-			return;
-		};
-		#[cfg(all(target_os = "android", debug_assertions))]
-		eprintln!(
-			"[anthers] keystore selftest: {}",
-			if store.selftest() { "ok" } else { "FAILED" }
-		);
-		let token = store.read();
-		#[cfg(all(target_os = "android", debug_assertions))]
-		eprintln!(
-			"[anthers] stored session: {}",
-			if token.is_some() { "present" } else { "none" }
-		);
-		// 🚨 **Answer even when there is no token.** The page is waiting on this to decide
-		// whether it is signed out; staying silent would leave it on a spinner forever. A null
-		// token settles the same promise and says, plainly, "nobody is signed in here".
-		let script = match token.as_deref().map(serde_json::to_string) {
-			Some(Ok(literal)) => format!("globalThis.__ANTHERS_NATIVE__?.setToken({literal});"),
-			_ => "globalThis.__ANTHERS_NATIVE__?.setToken(null);".to_string(),
-		};
-		let webview = webview.clone();
-		let _ = app.run_on_main_thread(move || {
-			let _ = webview.eval(&script);
-		});
-	});
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
 	let script = runtime_script(&api_base_url());
@@ -183,7 +318,6 @@ pub fn run() {
 					}
 					Ok(())
 				})
-				.on_webview_ready(restore_session)
 				.build(),
 		)
 		// The browser handoff. Its own plugin rather than `tauri-plugin-opener`, because the
@@ -219,6 +353,31 @@ pub fn run() {
 		)
 		.setup(|app| {
 			app.manage(PendingCode::default());
+
+			// The session is read from the keystore once, on its own thread, and kept in
+			// process memory for the transport to attach. The read blocks on the Android main
+			// looper (see `keystore.rs`), and requests wait on `Session::token` until it
+			// answers, so the first "who am I" after boot does not go out anonymous.
+			let session = Session::new();
+			let boot = session.clone();
+			let store = app.state::<Keystore>().inner().clone();
+			std::thread::spawn(move || {
+				#[cfg(all(target_os = "android", debug_assertions))]
+				eprintln!(
+					"[anthers] keystore selftest: {}",
+					if store.selftest() { "ok" } else { "FAILED" }
+				);
+				let present = boot.load(&store);
+				#[cfg(all(target_os = "android", debug_assertions))]
+				eprintln!(
+					"[anthers] stored session: {}",
+					if present { "present" } else { "none" }
+				);
+				#[cfg(not(all(target_os = "android", debug_assertions)))]
+				let _ = present;
+			});
+			app.manage(session);
+			app.manage(Transport::new());
 
 			// A link that opens the app while it is running arrives here. The code is kept for
 			// the webview to pull on boot AND emitted, because the two cases are different: a
@@ -258,10 +417,11 @@ pub fn run() {
 			auth::begin_sign_in,
 			auth::await_sign_in,
 			auth::has_pending_sign_in,
-			auth::session_token,
 			auth::complete_sign_in,
 			auth::take_pending_code,
-			auth::sign_out
+			auth::sign_out,
+			transport::native_fetch,
+			transport::cancel_native_fetch
 		])
 		.run(tauri::generate_context!())
 		.expect("error while running the Anthers mobile shell");
@@ -269,6 +429,22 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
+	/// The runtime injected into every webview must not hand the page the session, and must
+	/// carry the transport the web client sends every request and upload through.
+	#[test]
+	fn the_runtime_never_hands_the_page_the_token() {
+		let script = super::runtime_script("https://anthers.org");
+		for forbidden in ["getToken", "setToken", "whenTokenReady", "session_token"] {
+			assert!(
+				!script.contains(forbidden),
+				"the injected runtime still exposes {forbidden}"
+			);
+		}
+		assert!(script.contains("apiBaseUrl"));
+		assert!(script.contains("fetch:"));
+		assert!(script.contains("clearSession"));
+	}
+
 	/// The two properties a packaged build must keep, asserted beside the config they
 	/// live in: a content security policy is set, and the window has no command that
 	/// opens an address or spawns anything. The policy's sources are read rather than

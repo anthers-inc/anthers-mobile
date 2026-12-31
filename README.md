@@ -137,8 +137,16 @@ platform-tagged seam `apiBaseUrl()`, `isNative()` and `isDesktop()` read — thr
 desktop carries the same shape with `platform: "desktop"`, which is what stops a phone from
 inheriting the desktop's home preference or its settings section.
 
+**The runtime carries the shell's HTTP transport.** The web client sends every API call and
+upload through `fetch` on `__ANTHERS_NATIVE__`, and the shell answers it in Rust
+(`src-tauri/src/transport.rs`): it attaches `Authorization: Bearer` from the keystore-held
+session itself, only when the request's origin is the API origin, and refuses a session-marked
+request to any other origin. The token never enters JavaScript — the injected runtime has no
+`getToken` or `setToken` — and `clearSession()` gives the page a native way to drop the stored
+session on sign-out. A presigned storage upload marked `auth: "none"` goes out with no bearer.
+
 That origin is already admitted by the API's CORS and CSRF allow-lists, because Android produces
-the same origin Windows does. No platform change was needed for it.
+the same origin Windows does, so any request the webview itself makes is admitted too.
 
 ## The content security policy
 
@@ -222,14 +230,17 @@ Five things about that handoff are load-bearing and easy to undo:
   that never hands off, or a process Android reclaimed, still finishes. A code is single-use
   and the server burns its row on any redemption attempt, so **the poll is the phone's only
   redeemer**; the callback link's one job on Android is to open the app.
-- 🚨 **The page pulls its session at boot; the shell must not push it.** The keystore read
-  blocks, so the shell answers a `session_token` command when the page asks. The old push ran
-  when the read finished and often landed in the blank document the real page then replaced,
-  which is how a valid session rendered as a signed-out app.
+- 🚨 **The token stays in the shell, never in the page.** Sign-in writes it to the keystore and
+  keeps an in-process copy for the transport; the page's boot asks `/api/auth/me` through that
+  transport and is answered with the stored session, without ever being handed the token. The
+  startup keystore read blocks, so it runs on its own thread and requests wait for its answer
+  rather than going out anonymous — the old push into the page often landed in the blank
+  document the real page then replaced, which is how a valid session rendered as a signed-out
+  app. Signing out clears the keystore through the runtime's `clearSession()`.
 - 🚨 **After a successful redemption the shell reloads the webview.** The exchange usually
   finishes while the browser still owns the screen, and Android freezes a backgrounded
-  WebView — a queued promise or state update there may never run. The reloaded page pulls the
-  token on boot, which cannot be mistimed.
+  WebView — a queued promise or state update there may never run. The reloaded page boots
+  against the session the shell already holds, which cannot be mistimed.
 
 **The same handoff carries the publishing grant.** A creator whose ATProto permission lapsed
 opens the authorize page with `purpose=publish`. The app binds the enrollment to its own

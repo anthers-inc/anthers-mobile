@@ -45,7 +45,10 @@ dependencies = [
 name = "anthers-mobile"
 version = "2026.12.3"
 dependencies = [
+ "base64 0.22.1",
+ "bytes",
  "getrandom 0.2.17",
+ "http-body",
  "serde",
  "serde_json",
  "sha2",

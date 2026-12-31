@@ -20,6 +20,12 @@ tauri-build = { version = "^2.0.0", features = [] }
 tauri = { version = "^2.0.0", features = [] }
 # Only to quote the API origin correctly into the injected script.
 serde_json = "1.0"
+# The native transport crosses Tauri's JSON-only Android IPC boundary with base64, and
+# streams request bodies through the `http-body` trait so upload progress is reported as
+# bytes leave. All three crates are already in the dependency tree through reqwest.
+base64 = "0.22"
+bytes = "1"
+http-body = "1"
 # Delivers `https://anthers.org/...` into the app once Android has verified the domain
 # against the association file the platform serves. Mobile registers deep links through
 # `tauri.conf.json` only — runtime registration is desktop-only.
@@ -28,7 +34,7 @@ tauri-plugin-deep-link = "^2.0.0"
 # webview: a password typed here would be a second host asking for a credential it is not
 # the authority on.
 tauri-plugin-opener = "^2.0.0"
-tokio = { version = "1", features = ["time"] }
+tokio = { version = "1", features = ["time", "sync", "macros", "rt"] }
 # The two pre-auth calls, posted from Rust so they never depend on the webview's CORS.
 tauri-plugin-http = "^2.0.0"
 # PKCE: a random verifier and the SHA-256 challenge derived from it.
